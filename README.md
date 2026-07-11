@@ -131,8 +131,8 @@ Point a GitHub repo webhook at your orchestrator:
 
 **When a session is created (defaults):**
 
-- `issues.opened` / `issues.reopened` if the issue already has label `DEVIN_HELP` (`WEBHOOK_TRIGGER_LABEL`)
-- `issues.labeled` when the new label is `DEVIN_HELP`
+- `issues.opened` / `issues.reopened` if the issue already has label `Devin:remediate` (`WEBHOOK_TRIGGER_LABEL`)
+- `issues.labeled` when the new label is `Devin:remediate`
 - PRs and other actions are acknowledged but ignored
 - Already-tracked issues with an active session are skipped
 
@@ -143,7 +143,7 @@ Point a GitHub repo webhook at your orchestrator:
 # 2. Forward deliveries to the local orchestrator
 npx smee-client --url https://smee.io/<channel> --target http://localhost:8000/webhook
 
-# 3. Open or label an issue with DEVIN_HELP — watch /tasks and the dashboard
+# 3. Open or label an issue with Devin:remediate — watch /tasks and the dashboard
 ```
 
 Smoke-test the receiver without GitHub:
@@ -155,7 +155,7 @@ curl -s -X POST http://localhost:8000/webhook \
   -H 'X-GitHub-Delivery: local-test-1' \
   -d '{
     "action": "labeled",
-    "label": {"name": "DEVIN_HELP"},
+    "label": {"name": "Devin:remediate"},
     "issue": {
       "number": 1,
       "title": "Upgrade dependency X (breaking)",
@@ -229,7 +229,7 @@ curl -s 'http://localhost:8000/report?refresh=true' | jq
 | `DEVIN_MODE` | No | `normal` (default), `fast`, etc. |
 | `GITHUB_TOKEN` | No | PAT for better rate limits when fetching issue metadata |
 | `GITHUB_WEBHOOK_SECRET` | No | HMAC secret for `X-Hub-Signature-256` (optional for SMEE) |
-| `WEBHOOK_TRIGGER_LABEL` | No | Label gate for webhooks (default `DEVIN_HELP`; empty = all open/reopen) |
+| `WEBHOOK_TRIGGER_LABEL` | No | Label gate for webhooks (default `Devin:remediate`; empty = all open/reopen) |
 | `STATE_FILE` | No | Path to JSON state (Docker: `/data/state.json`) |
 | `LOG_LEVEL` | No | Default `INFO` |
 

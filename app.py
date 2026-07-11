@@ -46,7 +46,7 @@ GITHUB_TOKEN = os.getenv("GITHUB_TOKEN", "")
 GITHUB_WEBHOOK_SECRET = os.getenv("GITHUB_WEBHOOK_SECRET", "")
 # Only remediate issues that carry this label (opened with it, or newly labeled).
 # Set to empty string to trigger on every issues.opened / issues.reopened event.
-WEBHOOK_TRIGGER_LABEL = os.getenv("WEBHOOK_TRIGGER_LABEL", "DEVIN_HELP")
+WEBHOOK_TRIGGER_LABEL = os.getenv("WEBHOOK_TRIGGER_LABEL", "Devin:remediate")
 STATE_FILE = Path(os.getenv("STATE_FILE", "/data/state.json"))
 DEVIN_MODE = os.getenv("DEVIN_MODE", "normal")  # normal | fast | lite | ultra | fusion
 logging.basicConfig(
@@ -661,7 +661,7 @@ async def github_webhook(
 
     Trigger rules (default):
       - issues.opened / issues.reopened when the issue has label WEBHOOK_TRIGGER_LABEL
-        (default DEVIN_HELP)
+        (default Devin:remediate)
       - issues.labeled when the new label is WEBHOOK_TRIGGER_LABEL
       - If WEBHOOK_TRIGGER_LABEL is empty: open/reopen of any issue
 
