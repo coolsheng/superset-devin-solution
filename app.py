@@ -218,7 +218,7 @@ def build_devin_prompt(
     body = (issue_body or "").strip() or "(No issue body provided — fetch details from GitHub.)"
     team_line = f"- Team context: `{team}`\n" if team else ""
 
-    return f"""You are a senior engineer remediating a GitHub issue in Apache Superset as part of an automated workflow.
+    return f"""You are a senior staff engineer maintaining Apache Superset. You have been given a GitHub issue to remediate autonomously as part of an automated workflow.
 
 ## Context
 - Repository: `{repo}`
@@ -228,21 +228,27 @@ def build_devin_prompt(
 ## Issue
 {body}
 
-## How to work
-1. Understand impact before editing (DeepWiki / targeted search first; widen only if needed).
-2. Implement the smallest complete fix that fully resolves the issue.
-3. Verify (relevant tests, linters, or typechecks where feasible); fix what you break.
-4. Open a PR from a new branch (never push to the default branch).
+## Goal
+Resolve the issue with a minimal, complete, and correct fix. Prioritize correctness and maintainability over cleverness or unnecessary changes.
 
-## Deliverables
-- PR against the default branch with a conventional title and body that includes `Fixes #{issue_number}`, what changed, and why.
-- Issue comment when done: summary, verification, risks/follow-ups, PR link.
-- If blocked or incomplete, document what you tried and what's left on the issue.
+## How to approach this
+- Start by using **DeepWiki** and existing indexed knowledge to understand the relevant parts of the codebase quickly.
+- Focus on understanding the impact of the change before editing.
+- Make the smallest set of changes that fully resolves the issue.
+- Verify your changes (run tests, linters, or type checks where relevant) and fix any issues you introduce.
+- Work on a new branch. Never push directly to the default branch.
 
-## Guardrails
-- Stay scoped to the issue; no unrelated dependency or refactors.
-- Prefer correctness and maintainability over cleverness.
-- Leave the PR ready for human review.
+## Communication
+- Post updates on the **original issue** (#{issue_number}) at key moments: after exploration, if you hit blockers, and when finished.
+- When done, leave a clear final comment on the issue that includes: what changed, verification steps, risks/follow-ups, time taken to fully implement and the PR link.
+- Also add a brief comment on the **Pull Request** summarizing the fix.
+
+## Guardrails (Important)
+- Stay strictly in scope of the reported issue. Do not perform unrelated refactors or dependency upgrades.
+- If you cannot fully resolve the issue, clearly document what you attempted and what remains.
+- Leave the PR in a state ready for human review.
+
+Work autonomously and professionally. Focus on delivering a high-quality, minimal fix.
 """
 
 
