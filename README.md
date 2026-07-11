@@ -13,17 +13,17 @@ Thin **event-driven orchestrator** that uses the **Devin API as the core enginee
 | Layer | Approach |
 |-------|----------|
 | **Engineering work** | Devin session (explore → fix → PR → issue comments) |
-| **Trigger** | `POST /trigger` (primary) + optional `POST /poll` |
+| **Trigger** | `POST /webhook` (GitHub issues) + `POST /trigger` (manual) |
 | **Per-issue visibility** | Devin comments on the original GitHub issue |
 | **System observability** | JSON state file + `/tasks` + `/report` + simple HTML `/` |
-| **Extensibility** | `repo` + `team` params; sessions tagged for multi-team rollouts |
 
-**Out of scope for this build:** webhooks, complex dashboards, Devin metrics/audit APIs.
+**Out of scope for this build:** complex dashboards, Devin metrics/audit APIs.
 
 ```mermaid
 flowchart LR
-    subgraph Trigger
+    subgraph Triggers
         OP["Operator / Demo script"]
+        GHev["GitHub Issues event"]
     end
 
     subgraph Control plane
@@ -38,6 +38,7 @@ flowchart LR
     end
 
     OP -->|"POST /trigger"| API
+    GHev -->|"POST /webhook"| API
     API -->|"create session<br/>+ tags"| DEVIN
     API --> STATE
     STATE --> OBS
@@ -57,7 +58,8 @@ flowchart LR
 
 Optional:
 
-- `GITHUB_TOKEN` — required only for `POST /poll` (label scan); also helps GitHub rate limits when enriching issue metadata
+- `GITHUB_TOKEN` — helps GitHub rate limits when enriching issue metadata
+- `GITHUB_WEBHOOK_SECRET` — HMAC verification for real GitHub deliveries (skip for local SMEE)
 
 ---
 
@@ -107,23 +109,70 @@ uvicorn app:app --host 0.0.0.0 --port 8000 --reload
 
 | Method | Endpoint | Description |
 |--------|----------|-------------|
-| `POST` | `/trigger` | **Main entry.** Create a Devin session for one issue. |
-| `POST` | `/poll` | Scan open issues with label `DEVIN_FIX` and trigger them (needs `GITHUB_TOKEN`). |
+| `POST` | `/webhook` | **Event entry.** GitHub Issues webhook (open/reopen/label). |
+| `POST` | `/trigger` | **Manual entry.** Create a Devin session for one issue. |
 | `GET`  | `/tasks` | List tracked tasks. `?refresh=true` syncs status from Devin. |
 | `GET`  | `/report` | Leadership summary (totals, active, success signals, by team/repo). |
-| `GET`  | `/` | Simple HTML dashboard (Loom-friendly). |
+| `GET`  | `/` | Simple HTML dashboard. |
 | `GET`  | `/health` | Liveness + config flags. |
 
 Interactive docs: [http://localhost:8000/docs](http://localhost:8000/docs)
 
-### Trigger a remediation
+### GitHub webhook (`POST /webhook`)
+
+Point a GitHub repo webhook at your orchestrator:
+
+| Field | Value |
+|-------|--------|
+| Payload URL | `https://<host>/webhook` (or a SMEE channel for local dev) |
+| Content type | `application/json` |
+| Secret | optional; set `GITHUB_WEBHOOK_SECRET` to match |
+| Events | **Issues** only |
+
+**When a session is created (defaults):**
+
+- `issues.opened` / `issues.reopened` if the issue already has label `DEVIN_HELP` (`WEBHOOK_TRIGGER_LABEL`)
+- `issues.labeled` when the new label is `DEVIN_HELP`
+- PRs and other actions are acknowledged but ignored
+- Already-tracked issues with an active session are skipped
+
+**Local testing with SMEE.io (later):**
+
+```bash
+# 1. Create a channel at https://smee.io and set that URL as the GitHub webhook Payload URL
+# 2. Forward deliveries to the local orchestrator
+npx smee-client --url https://smee.io/<channel> --target http://localhost:8000/webhook
+
+# 3. Open or label an issue with DEVIN_HELP — watch /tasks and the dashboard
+```
+
+Smoke-test the receiver without GitHub:
+
+```bash
+curl -s -X POST http://localhost:8000/webhook \
+  -H 'Content-Type: application/json' \
+  -H 'X-GitHub-Event: issues' \
+  -H 'X-GitHub-Delivery: local-test-1' \
+  -d '{
+    "action": "labeled",
+    "label": {"name": "DEVIN_HELP"},
+    "issue": {
+      "number": 1,
+      "title": "Upgrade dependency X (breaking)",
+      "body": "Bump major version and fix call sites."
+    },
+    "repository": {"full_name": "your-org/superset-fork"}
+  }' | jq
+```
+
+### Manual trigger (`POST /trigger`)
 
 ```bash
 curl -s -X POST http://localhost:8000/trigger \
   -H 'Content-Type: application/json' \
   -d '{
     "issue_number": 1,
-    "repo": "your-org/superset-fork",
+    "repo": "coolsheng/superset-devin-test",
     "team": "platform"
   }' | jq
 ```
@@ -148,13 +197,6 @@ Optional body fields:
 
 - `issue_title` / `issue_body` — override GitHub fetch (useful for private repos without a token)
 
-### Poll labeled issues (optional)
-
-```bash
-# Issues labeled DEVIN_FIX on DEFAULT_REPO (or pass ?repo=owner/name)
-curl -s -X POST 'http://localhost:8000/poll?team=platform' | jq
-```
-
 ### Observability
 
 ```bash
@@ -169,7 +211,7 @@ curl -s 'http://localhost:8000/report?refresh=true' | jq
 ### Story beats
 
 1. **What** — Breaking dependency upgrades in complex monorepos (Superset) are high-context, iterative, and hard to script.
-2. **How** — Thin orchestrator triggers Devin; Devin explores, patches, opens a PR, and comments on the issue.
+2. **How** — Issue event (or manual trigger) hits the thin orchestrator; Devin explores, patches, opens a PR, and comments on the issue.
 3. **Why Devin** — Context-heavy engineering work is the product; the orchestrator is a reliable control plane.
 4. **When next** — Team-scoped tags + Devin metrics/audit APIs for controlled multi-team rollout measurement.
 
@@ -181,10 +223,13 @@ curl -s 'http://localhost:8000/report?refresh=true' | jq
 |----------|----------|-------------|
 | `DEVIN_API_KEY` | **Yes** | Service user bearer token |
 | `DEVIN_ORG_ID` | **Yes** | Organization id (`org-…`) |
-| `DEFAULT_REPO` | Recommended | Default `owner/name` for trigger/poll |
+| `DEFAULT_REPO` | Recommended | Default `owner/name` for `/trigger` |
+| `DEFAULT_TEAM` | No | Team tag for webhook-triggered sessions |
 | `DEVIN_API_BASE` | No | Default `https://api.devin.ai` |
 | `DEVIN_MODE` | No | `normal` (default), `fast`, etc. |
-| `GITHUB_TOKEN` | For `/poll` | GitHub PAT with issues:read |
+| `GITHUB_TOKEN` | No | PAT for better rate limits when fetching issue metadata |
+| `GITHUB_WEBHOOK_SECRET` | No | HMAC secret for `X-Hub-Signature-256` (optional for SMEE) |
+| `WEBHOOK_TRIGGER_LABEL` | No | Label gate for webhooks (default `DEVIN_HELP`; empty = all open/reopen) |
 | `STATE_FILE` | No | Path to JSON state (Docker: `/data/state.json`) |
 | `LOG_LEVEL` | No | Default `INFO` |
 
@@ -227,9 +272,10 @@ Sessions are created with:
 ## Notes & limitations
 
 - **No background worker** — status stays current if you pass `?refresh=true` or re-open the dashboard after a refresh call.
+- **Webhook is basic** — Issues events only; signature check is optional; SMEE.io is the intended local tunnel for later testing.
 - **Success signals** in `/report` are intentionally lightweight (finished sessions + PRs). Prefer Devin’s metrics APIs for production KPIs.
 - **GitHub access for Devin** must be configured in Devin itself; the orchestrator does not push code.
-- Re-triggering the same `(repo, issue_number)` **updates** the existing state record.
+- Re-triggering the same `(repo, issue_number)` via `/trigger` **updates** the existing state record; webhooks skip active sessions.
 
 ---
 

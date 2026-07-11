@@ -278,9 +278,11 @@
         </table>
       {% else %}
         <div class="empty">
-          No remediations yet. Trigger one with
+          No remediations yet. Use
           <code>POST /trigger</code>
-          — e.g.
+          or open/label an issue so
+          <code>POST /webhook</code>
+          fires — e.g.
           <code>{"issue_number": 1, "repo": "you/superset-fork", "team": "platform"}</code>
         </div>
       {% endif %}
