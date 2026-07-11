@@ -1,2 +1,238 @@
-# superset-devin-solution
-Using Devin in this kewl repo
+# Devin Issue Remediation Orchestrator
+
+Thin **event-driven orchestrator** that uses the **Devin API as the core engineering primitive** to remediate GitHub issues in a forked Apache Superset repository.
+
+**Demo focus:** one **breaking-change dependency upgrade** issue
+**Orchestrator role:** trigger sessions, tag them for team/repo rollouts, and expose lightweight system state.
+
+
+---
+
+## Architecture (intentionally thin)
+
+| Layer | Approach |
+|-------|----------|
+| **Engineering work** | Devin session (explore → fix → PR → issue comments) |
+| **Trigger** | `POST /trigger` (primary) + optional `POST /poll` |
+| **Per-issue visibility** | Devin comments on the original GitHub issue |
+| **System observability** | JSON state file + `/tasks` + `/report` + simple HTML `/` |
+| **Extensibility** | `repo` + `team` params; sessions tagged for multi-team rollouts |
+
+**Out of scope for this build:** webhooks, complex dashboards, Devin metrics/audit APIs.
+
+```mermaid
+flowchart LR
+    subgraph Trigger
+        OP["Operator / Demo script"]
+    end
+
+    subgraph Control plane
+        API["FastAPI Orchestrator"]
+        STATE[("state.json")]
+        OBS["/tasks · /report · /"]
+    end
+
+    subgraph Engineering
+        DEVIN["Devin API v3"]
+        GH["GitHub issue + PR"]
+    end
+
+    OP -->|"POST /trigger"| API
+    API -->|"create session<br/>+ tags"| DEVIN
+    API --> STATE
+    STATE --> OBS
+    DEVIN -->|"explore → fix → PR<br/>+ issue comments"| GH
+```
+
+---
+
+## Prerequisites
+
+1. **Devin access** with API enabled  
+   - Service user API key (`DEVIN_API_KEY`, often `cog_…`)  
+   - Organization ID (`DEVIN_ORG_ID`, `org-…`)  
+   - Devin connected to the **target GitHub fork** (so it can comment + open PRs)
+2. **Docker** + Docker Compose (recommended), *or* Python 3.11+
+3. A **forked Superset repo** with at least one remediation issue (e.g. dependency upgrade)
+
+Optional:
+
+- `GITHUB_TOKEN` — required only for `POST /poll` (label scan); also helps GitHub rate limits when enriching issue metadata
+
+---
+
+## Quick start (Docker)
+
+```bash
+# 1. Configure env
+cp .env.example .env
+# Edit .env — set DEVIN_API_KEY, DEVIN_ORG_ID, DEFAULT_REPO
+
+# 2. Build & run
+docker compose up --build -d
+
+# 3. Health check
+curl -s http://localhost:8000/health | jq
+
+# 4. Open dashboard
+open http://localhost:8000/
+```
+
+State is persisted on the Docker volume `orchestrator-state` (`/data/state.json` in the container).
+
+---
+
+## Local run (without Docker)
+
+```bash
+python -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+
+cp .env.example .env
+# export vars from .env, or use a tool that loads it
+
+mkdir -p data
+export STATE_FILE=./data/state.json
+export DEVIN_API_KEY=...
+export DEVIN_ORG_ID=...
+export DEFAULT_REPO=your-org/superset-fork
+
+uvicorn app:app --host 0.0.0.0 --port 8000 --reload
+```
+
+---
+
+## API
+
+| Method | Endpoint | Description |
+|--------|----------|-------------|
+| `POST` | `/trigger` | **Main entry.** Create a Devin session for one issue. |
+| `POST` | `/poll` | Scan open issues with label `DEVIN_FIX` and trigger them (needs `GITHUB_TOKEN`). |
+| `GET`  | `/tasks` | List tracked tasks. `?refresh=true` syncs status from Devin. |
+| `GET`  | `/report` | Leadership summary (totals, active, success signals, by team/repo). |
+| `GET`  | `/` | Simple HTML dashboard (Loom-friendly). |
+| `GET`  | `/health` | Liveness + config flags. |
+
+Interactive docs: [http://localhost:8000/docs](http://localhost:8000/docs)
+
+### Trigger a remediation
+
+```bash
+curl -s -X POST http://localhost:8000/trigger \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "issue_number": 1,
+    "repo": "your-org/superset-fork",
+    "team": "platform"
+  }' | jq
+```
+
+Response (shape):
+
+```json
+{
+  "issue_number": 1,
+  "repo": "your-org/superset-fork",
+  "team": "platform",
+  "session_id": "devin-…",
+  "session_url": "https://app.devin.ai/sessions/…",
+  "status": "running",
+  "tags": ["issue:1", "repo:your-org/superset-fork", "team:platform", "..."],
+  "created_at": "…",
+  "updated_at": "…"
+}
+```
+
+Optional body fields:
+
+- `issue_title` / `issue_body` — override GitHub fetch (useful for private repos without a token)
+
+### Poll labeled issues (optional)
+
+```bash
+# Issues labeled DEVIN_FIX on DEFAULT_REPO (or pass ?repo=owner/name)
+curl -s -X POST 'http://localhost:8000/poll?team=platform' | jq
+```
+
+### Observability
+
+```bash
+curl -s 'http://localhost:8000/tasks?refresh=true' | jq
+curl -s 'http://localhost:8000/report?refresh=true' | jq
+```
+
+---
+
+## Demo script (Loom / VP narrative)
+
+### Story beats
+
+1. **What** — Breaking dependency upgrades in complex monorepos (Superset) are high-context, iterative, and hard to script.
+2. **How** — Thin orchestrator triggers Devin; Devin explores, patches, opens a PR, and comments on the issue.
+3. **Why Devin** — Context-heavy engineering work is the product; the orchestrator is a reliable control plane.
+4. **When next** — Team-scoped tags + Devin metrics/audit APIs for controlled multi-team rollout measurement.
+
+---
+
+## Environment variables
+
+| Variable | Required | Description |
+|----------|----------|-------------|
+| `DEVIN_API_KEY` | **Yes** | Service user bearer token |
+| `DEVIN_ORG_ID` | **Yes** | Organization id (`org-…`) |
+| `DEFAULT_REPO` | Recommended | Default `owner/name` for trigger/poll |
+| `DEVIN_API_BASE` | No | Default `https://api.devin.ai` |
+| `DEVIN_MODE` | No | `normal` (default), `fast`, etc. |
+| `GITHUB_TOKEN` | For `/poll` | GitHub PAT with issues:read |
+| `STATE_FILE` | No | Path to JSON state (Docker: `/data/state.json`) |
+| `LOG_LEVEL` | No | Default `INFO` |
+
+---
+
+## Devin prompt strategy
+
+On each `/trigger`, the orchestrator builds a prompt that instructs Devin to:
+
+1. Treat the work as a **breaking-change dependency upgrade** (or the issue’s actual type).
+2. **Explore** impact across the codebase.
+3. Make **minimal but complete** fixes.
+4. **Comment progress** on the original GitHub issue.
+5. Open a **PR linked to the issue**.
+6. Post a **final summary** on the issue (including PR URL).
+
+Sessions are created with:
+
+- `repos: [owner/name]`
+- tags: `issue:{n}`, `repo:{owner/name}`, `team:{team}` (if provided), `orchestrator:superset-devin-solution`
+
+---
+
+## Project layout
+
+```
+.
+├── app.py                 # FastAPI app, Devin client, state, endpoints
+├── templates/
+│   └── dashboard.html     # Simple Loom dashboard
+├── requirements.txt
+├── Dockerfile
+├── docker-compose.yml
+├── .env.example
+└── README.md
+```
+
+---
+
+## Notes & limitations
+
+- **No background worker** — status stays current if you pass `?refresh=true` or re-open the dashboard after a refresh call.
+- **Success signals** in `/report` are intentionally lightweight (finished sessions + PRs). Prefer Devin’s metrics APIs for production KPIs.
+- **GitHub access for Devin** must be configured in Devin itself; the orchestrator does not push code.
+- Re-triggering the same `(repo, issue_number)` **updates** the existing state record.
+
+---
+
+## License
+
+See [LICENSE](./LICENSE).

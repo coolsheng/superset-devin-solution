@@ -1,0 +1,16 @@
+services:
+  orchestrator:
+    build: .
+    ports:
+      - "8000:8000"
+    env_file:
+      - .env
+    environment:
+      # Override path inside the container; host file lives on the named volume.
+      STATE_FILE: /data/state.json
+    volumes:
+      - orchestrator-state:/data
+    restart: unless-stopped
+
+volumes:
+  orchestrator-state:
