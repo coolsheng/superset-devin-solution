@@ -235,7 +235,7 @@ def build_devin_prompt(
 {body}
 
 ## Goal
-Resolve the issue with a minimal, complete, and correct fix. Prioritize correctness and maintainability over cleverness or unnecessary changes.
+Resolve the issue with a minimal, complete, and correct fix. If it's a major dependency change, check for breaking changes to the codebase.
 
 ## How to approach this
 - Start by using **DeepWiki** and existing indexed knowledge to understand the relevant parts of the codebase quickly.
