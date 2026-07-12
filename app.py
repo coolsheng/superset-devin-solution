@@ -6,7 +6,8 @@ Thin event-driven FastAPI service that uses the Devin API as the core primitive
 to remediate GitHub issues (focus: breaking-change dependency upgrades).
 
 Design choices (kept intentionally simple for a demo-ready build):
-- Trigger paths: POST /trigger (manual) + POST /webhook (GitHub issues events).
+- Trigger-first flow: POST /trigger creates a Devin session (requires remediable label).
+- Optional scan: POST /scan-for-work finds open labeled issues and triggers them.
 - Per-issue visibility: Devin is instructed to comment on the original GitHub issue.
 - System observability: lightweight JSON state file + /tasks + /report.
 - Extensibility: optional repo + team params; team/repo stored and taggable on sessions.
@@ -14,8 +15,6 @@ Design choices (kept intentionally simple for a demo-ready build):
 
 from __future__ import annotations
 
-import hashlib
-import hmac
 import json
 import logging
 import os
@@ -26,7 +25,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 import httpx
-from fastapi import FastAPI, Header, HTTPException, Query, Request
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel, Field
@@ -39,14 +38,9 @@ DEVIN_API_KEY = os.getenv("DEVIN_API_KEY", "")
 DEVIN_ORG_ID = os.getenv("DEVIN_ORG_ID", "")
 DEVIN_API_BASE = os.getenv("DEVIN_API_BASE", "https://api.devin.ai").rstrip("/")
 DEFAULT_REPO = os.getenv("DEFAULT_REPO", "apache/superset")
-DEFAULT_TEAM = os.getenv("DEFAULT_TEAM", "") or None
 GITHUB_TOKEN = os.getenv("GITHUB_TOKEN", "")
-# Optional. When set, POST /webhook verifies X-Hub-Signature-256.
-# Leave unset for local SMEE.io tunnels during early testing.
-GITHUB_WEBHOOK_SECRET = os.getenv("GITHUB_WEBHOOK_SECRET", "")
-# Only remediate issues that carry this label (opened with it, or newly labeled).
-# Set to empty string to trigger on every issues.opened / issues.reopened event.
-WEBHOOK_TRIGGER_LABEL = os.getenv("WEBHOOK_TRIGGER_LABEL", "Devin:remediate")
+# Issues must carry this label before /trigger will start a Devin session.
+REMEDIATE_LABEL = os.getenv("REMEDIATE_LABEL", "Devin:remediate")
 STATE_FILE = Path(os.getenv("STATE_FILE", "/data/state.json"))
 DEVIN_MODE = os.getenv("DEVIN_MODE", "normal")  # normal | fast | lite | ultra | fusion
 logging.basicConfig(
@@ -67,7 +61,14 @@ _state_lock = threading.Lock()
 class TriggerRequest(BaseModel):
     """Body for POST /trigger."""
 
-    issue_number: int = Field(..., ge=1, description="GitHub issue number to remediate")
+    issue_number: Optional[int] = Field(
+        None,
+        ge=1,
+        description=(
+            "GitHub issue number to remediate. If omitted, uses the first open issue "
+            f"with the `{REMEDIATE_LABEL}` label."
+        ),
+    )
     repo: Optional[str] = Field(
         None,
         description="owner/name of the repo. Defaults to DEFAULT_REPO env var.",
@@ -80,11 +81,11 @@ class TriggerRequest(BaseModel):
     )
     issue_title: Optional[str] = Field(
         None,
-        description="Optional title override (otherwise fetched from GitHub if token set).",
+        description="Optional title override (otherwise fetched from GitHub).",
     )
     issue_body: Optional[str] = Field(
         None,
-        description="Optional body override (otherwise fetched from GitHub if token set).",
+        description="Optional body override (otherwise fetched from GitHub).",
     )
 
 
@@ -325,8 +326,24 @@ def _safe_json(resp: httpx.Response) -> Any:
 
 
 # ---------------------------------------------------------------------------
-# Optional GitHub helpers (issue metadata enrichment)
+# GitHub helpers (issue fetch + label gate)
 # ---------------------------------------------------------------------------
+
+
+def _normalize_repo(repo: str) -> str:
+    """Accept owner/name or a github.com URL; return owner/name."""
+    repo = repo.strip().rstrip("/")
+    for prefix in (
+        "https://github.com/",
+        "http://github.com/",
+        "github.com/",
+    ):
+        if repo.lower().startswith(prefix):
+            repo = repo[len(prefix) :]
+            break
+    if repo.endswith(".git"):
+        repo = repo[: -len(".git")]
+    return repo
 
 
 def _github_headers() -> dict[str, str]:
@@ -340,8 +357,33 @@ def _github_headers() -> dict[str, str]:
     return headers
 
 
+def _issue_label_names(issue: dict[str, Any]) -> set[str]:
+    names: set[str] = set()
+    for label in issue.get("labels") or []:
+        if isinstance(label, dict) and label.get("name"):
+            names.add(str(label["name"]))
+        elif isinstance(label, str):
+            names.add(label)
+    return names
+
+
+def _require_remediate_label(issue: dict[str, Any], *, repo: str, issue_number: int) -> None:
+    labels = _issue_label_names(issue)
+    if REMEDIATE_LABEL not in labels:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "error": f"Issue does not have the {REMEDIATE_LABEL} label",
+                "repo": repo,
+                "issue_number": issue_number,
+                "required_label": REMEDIATE_LABEL,
+                "labels": sorted(labels),
+            },
+        )
+
+
 async def fetch_github_issue(repo: str, issue_number: int) -> dict[str, Any]:
-    """Fetch issue title/body from GitHub. Works unauthenticated for public repos (rate-limited)."""
+    """Fetch issue from GitHub. Works unauthenticated for public repos (rate-limited)."""
     url = f"https://api.github.com/repos/{repo}/issues/{issue_number}"
     async with httpx.AsyncClient(timeout=30.0) as client:
         resp = await client.get(url, headers=_github_headers())
@@ -359,74 +401,39 @@ async def fetch_github_issue(repo: str, issue_number: int) -> dict[str, Any]:
         return resp.json()
 
 
-# ---------------------------------------------------------------------------
-# GitHub webhook helpers
-# ---------------------------------------------------------------------------
+async def get_issues_with_label(
+    repo: str,
+    label: str,
+    *,
+    state: str = "open",
+) -> list[dict[str, Any]]:
+    """List issues with a given label. Excludes pull requests."""
+    url = f"https://api.github.com/repos/{repo}/issues"
+    params = {"state": state, "labels": label, "per_page": 50}
+    async with httpx.AsyncClient(timeout=30.0) as client:
+        resp = await client.get(url, headers=_github_headers(), params=params)
+        if resp.status_code >= 400:
+            raise HTTPException(
+                status_code=502,
+                detail={
+                    "message": "Failed to list GitHub issues",
+                    "status_code": resp.status_code,
+                    "body": _safe_json(resp),
+                },
+            )
+        return [i for i in resp.json() if "pull_request" not in i]
 
 
-def _verify_github_signature(body: bytes, signature_header: str | None) -> None:
-    """
-    Verify X-Hub-Signature-256 when GITHUB_WEBHOOK_SECRET is configured.
-    No-op (accept) when secret is unset — convenient for SMEE.io local testing.
-    """
-    if not GITHUB_WEBHOOK_SECRET:
-        return
-    if not signature_header or not signature_header.startswith("sha256="):
-        raise HTTPException(status_code=401, detail="Missing or invalid X-Hub-Signature-256")
-    expected = hmac.new(
-        GITHUB_WEBHOOK_SECRET.encode("utf-8"),
-        body,
-        hashlib.sha256,
-    ).hexdigest()
-    received = signature_header.removeprefix("sha256=")
-    if not hmac.compare_digest(expected, received):
-        raise HTTPException(status_code=401, detail="Webhook signature mismatch")
+async def find_first_issue_with_label(repo: str, label: str) -> dict[str, Any]:
+    """Return the first open issue with the remediable label."""
+    issues = await get_issues_with_label(repo, label, state="open")
+    if not issues:
+        raise HTTPException(
+            status_code=404,
+            detail=f"No open issues with label {label!r} in {repo}",
+        )
+    return issues[0]
 
-
-def _issue_label_names(issue: dict[str, Any]) -> set[str]:
-    labels = issue.get("labels") or []
-    names: set[str] = set()
-    for label in labels:
-        if isinstance(label, dict) and label.get("name"):
-            names.add(str(label["name"]))
-        elif isinstance(label, str):
-            names.add(label)
-    return names
-
-
-def _should_trigger_from_issues_event(payload: dict[str, Any]) -> tuple[bool, str]:
-    """
-    Decide whether an issues webhook should start a Devin session.
-
-    Returns (should_trigger, reason).
-    """
-    action = payload.get("action")
-    issue = payload.get("issue") or {}
-
-    # GitHub also delivers PR "issues" events for some integrations; skip PRs.
-    if "pull_request" in issue:
-        return False, "ignored: pull_request"
-
-    if action not in {"opened", "reopened", "labeled"}:
-        return False, f"ignored: action={action}"
-
-    required = (WEBHOOK_TRIGGER_LABEL or "").strip()
-    if not required:
-        # No label gate — fire on open/reopen only (label-only noise otherwise).
-        if action in {"opened", "reopened"}:
-            return True, f"accepted: action={action} (no label gate)"
-        return False, "ignored: labeled events require WEBHOOK_TRIGGER_LABEL"
-
-    if action == "labeled":
-        label_name = (payload.get("label") or {}).get("name") or ""
-        if label_name == required:
-            return True, f"accepted: labeled {required}"
-        return False, f"ignored: label={label_name!r} (want {required!r})"
-
-    # opened / reopened — only if the issue already carries the gate label
-    if required in _issue_label_names(issue):
-        return True, f"accepted: action={action} with label {required}"
-    return False, f"ignored: action={action} missing label {required}"
 
 # ---------------------------------------------------------------------------
 # Core remediation flow
@@ -435,30 +442,47 @@ def _should_trigger_from_issues_event(payload: dict[str, Any]) -> tuple[bool, st
 
 async def trigger_remediation(
     *,
-    issue_number: int,
+    issue_number: int | None = None,
     repo: str | None = None,
     team: str | None = None,
     issue_title: str | None = None,
     issue_body: str | None = None,
+    gh_issue: dict[str, Any] | None = None,
+    require_label: bool = True,
 ) -> TaskRecord:
-    repo = (repo or DEFAULT_REPO).strip()
-    if "/" not in repo:
+    """
+    Resolve the target issue, enforce the remediable label, create a Devin session.
+
+    If issue_number is omitted, auto-selects the first open issue with REMEDIATE_LABEL.
+    """
+    repo = _normalize_repo(repo or DEFAULT_REPO)
+    if "/" not in repo or repo.count("/") != 1:
         raise HTTPException(
             status_code=400,
-            detail="repo must be in owner/name format",
+            detail="repo must be in owner/name format (or a github.com URL)",
         )
 
-    # Enrich from GitHub when title/body not provided.
-    if not issue_title or not issue_body:
-        try:
+    if gh_issue is None:
+        if issue_number is not None:
             gh_issue = await fetch_github_issue(repo, issue_number)
-            issue_title = issue_title or gh_issue.get("title")
-            issue_body = issue_body or gh_issue.get("body")
-        except HTTPException as exc:
-            # Non-fatal if caller supplied enough context; fatal if we have nothing.
-            if not issue_title and not issue_body:
-                raise exc
-            logger.warning("Could not fetch issue metadata: %s", exc.detail)
+        else:
+            # Bonus: auto-find the first open issue with the remediable label.
+            gh_issue = await find_first_issue_with_label(repo, REMEDIATE_LABEL)
+            issue_number = int(gh_issue["number"])
+    else:
+        issue_number = int(issue_number or gh_issue["number"])
+
+    if "pull_request" in gh_issue:
+        raise HTTPException(
+            status_code=400,
+            detail=f"{repo}#{issue_number} is a pull request, not an issue",
+        )
+
+    if require_label:
+        _require_remediate_label(gh_issue, repo=repo, issue_number=issue_number)
+
+    issue_title = issue_title or gh_issue.get("title")
+    issue_body = issue_body if issue_body is not None else gh_issue.get("body")
 
     now = _utcnow()
     task = TaskRecord(
@@ -618,11 +642,10 @@ templates = Jinja2Templates(directory=str(Path(__file__).parent / "templates"))
 async def health() -> dict[str, Any]:
     return {
         "status": "ok",
-        "default_repo": DEFAULT_REPO,
+        "default_repo": _normalize_repo(DEFAULT_REPO),
+        "remediate_label": REMEDIATE_LABEL,
         "devin_configured": bool(DEVIN_API_KEY and DEVIN_ORG_ID),
         "github_token_configured": bool(GITHUB_TOKEN),
-        "webhook_secret_configured": bool(GITHUB_WEBHOOK_SECRET),
-        "webhook_trigger_label": WEBHOOK_TRIGGER_LABEL or None,
         "state_file": str(STATE_FILE),
     }
 
@@ -630,7 +653,10 @@ async def health() -> dict[str, Any]:
 @app.post("/trigger", response_model=TaskRecord)
 async def trigger(body: TriggerRequest) -> TaskRecord:
     """
-    Manual entry point: start a Devin session for a single issue.
+    Main entry point: start a Devin session for one issue that has the remediable label.
+
+    - With issue_number: fetch that issue; reject if it lacks REMEDIATE_LABEL.
+    - Without issue_number: auto-pick the first open issue labeled REMEDIATE_LABEL.
 
     Demo usage:
       curl -X POST localhost:8000/trigger \\
@@ -646,109 +672,56 @@ async def trigger(body: TriggerRequest) -> TaskRecord:
     )
 
 
-@app.post("/webhook")
-async def github_webhook(
-    request: Request,
-    x_github_event: Optional[str] = Header(None, alias="X-GitHub-Event"),
-    x_hub_signature_256: Optional[str] = Header(None, alias="X-Hub-Signature-256"),
-    x_github_delivery: Optional[str] = Header(None, alias="X-GitHub-Delivery"),
+@app.post("/scan-for-work")
+async def scan_for_work(
+    repo: Optional[str] = Query(None, description="owner/name; defaults to DEFAULT_REPO"),
+    team: Optional[str] = Query(None, description="Optional team tag applied to triggered sessions"),
+    skip_existing: bool = Query(
+        True,
+        description="Skip issues already tracked with a non-error session",
+    ),
 ) -> dict[str, Any]:
     """
-    GitHub webhook receiver for issue events.
-
-    Configure a repo (or org) webhook pointing at this path, event type **Issues**.
-    Local testing: SMEE.io (or similar) can forward deliveries to localhost.
-
-    Trigger rules (default):
-      - issues.opened / issues.reopened when the issue has label WEBHOOK_TRIGGER_LABEL
-        (default Devin:remediate)
-      - issues.labeled when the new label is WEBHOOK_TRIGGER_LABEL
-      - If WEBHOOK_TRIGGER_LABEL is empty: open/reopen of any issue
-
-    Signature verification runs only when GITHUB_WEBHOOK_SECRET is set.
+    Look for open issues with the remediable label and trigger remediation for each.
     """
-    body = await request.body()
-    _verify_github_signature(body, x_hub_signature_256)
+    target_repo = _normalize_repo(repo or DEFAULT_REPO)
+    issues = await get_issues_with_label(target_repo, REMEDIATE_LABEL, state="open")
+    triggered: list[TaskRecord] = []
+    skipped: list[dict[str, Any]] = []
+    errors: list[dict[str, Any]] = []
 
-    event = (x_github_event or "").strip()
-    delivery = x_github_delivery or "unknown"
+    for issue in issues:
+        number = int(issue["number"])
+        if skip_existing:
+            existing = find_task(target_repo, number)
+            if existing and existing.session_id and existing.status not in {"error"}:
+                skipped.append(
+                    {
+                        "issue_number": number,
+                        "reason": "already tracked",
+                        "session_id": existing.session_id,
+                        "status": existing.status,
+                    }
+                )
+                continue
+        try:
+            task = await trigger_remediation(
+                issue_number=number,
+                repo=target_repo,
+                team=team,
+                gh_issue=issue,
+            )
+            triggered.append(task)
+        except HTTPException as exc:
+            errors.append({"issue_number": number, "error": exc.detail})
 
-    if event == "ping":
-        logger.info("GitHub webhook ping delivery=%s", delivery)
-        return {"ok": True, "event": "ping", "delivery": delivery}
-
-    if event != "issues":
-        # Acknowledge other events so misconfigured multi-event hooks don't retry.
-        logger.info("Ignoring GitHub event=%s delivery=%s", event, delivery)
-        return {"ok": True, "event": event, "action": None, "handled": False, "reason": "unsupported event"}
-
-    try:
-        payload = json.loads(body)
-    except json.JSONDecodeError as exc:
-        raise HTTPException(status_code=400, detail="Invalid JSON payload") from exc
-
-    action = payload.get("action")
-    should, reason = _should_trigger_from_issues_event(payload)
-    logger.info(
-        "GitHub issues webhook delivery=%s action=%s should_trigger=%s reason=%s",
-        delivery,
-        action,
-        should,
-        reason,
-    )
-    if not should:
-        return {
-            "ok": True,
-            "event": event,
-            "action": action,
-            "handled": False,
-            "reason": reason,
-            "delivery": delivery,
-        }
-
-    issue = payload.get("issue") or {}
-    repo_full = (payload.get("repository") or {}).get("full_name")
-    if not repo_full:
-        raise HTTPException(status_code=400, detail="Missing repository.full_name in payload")
-    issue_number = issue.get("number")
-    if not issue_number:
-        raise HTTPException(status_code=400, detail="Missing issue.number in payload")
-
-    # Avoid duplicate sessions when GitHub redelivers or label is re-applied noisily.
-    existing = find_task(repo_full, int(issue_number))
-    if existing and existing.session_id and existing.status not in {"error"}:
-        logger.info(
-            "Skipping webhook trigger for %s#%s — already tracked session_id=%s status=%s",
-            repo_full,
-            issue_number,
-            existing.session_id,
-            existing.status,
-        )
-        return {
-            "ok": True,
-            "event": event,
-            "action": action,
-            "handled": False,
-            "reason": "already tracked",
-            "delivery": delivery,
-            "task": existing.model_dump(),
-        }
-
-    task = await trigger_remediation(
-        issue_number=int(issue_number),
-        repo=repo_full,
-        team=DEFAULT_TEAM,
-        issue_title=issue.get("title"),
-        issue_body=issue.get("body"),
-    )
     return {
-        "ok": True,
-        "event": event,
-        "action": action,
-        "handled": True,
-        "reason": reason,
-        "delivery": delivery,
-        "task": task.model_dump(),
+        "repo": target_repo,
+        "label": REMEDIATE_LABEL,
+        "scanned": len(issues),
+        "triggered": [t.model_dump() for t in triggered],
+        "skipped": skipped,
+        "errors": errors,
     }
 
 
