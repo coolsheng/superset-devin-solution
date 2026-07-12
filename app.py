@@ -6,8 +6,7 @@ Thin event-driven FastAPI service that uses the Devin API as the core primitive
 to remediate GitHub issues (focus: breaking-change dependency upgrades).
 
 Design choices (kept intentionally simple for a demo-ready build):
-- Trigger-first flow: POST /trigger creates a Devin session (requires remediable label).
-- Optional scan: POST /scan-for-work finds open labeled issues and triggers them.
+- Trigger paths: POST /trigger (manual, label-gated) + POST /webhook (GitHub label events).
 - Per-issue visibility: Devin is instructed to comment on the original GitHub issue.
 - System observability: lightweight JSON state file + /tasks + /report.
 - Extensibility: optional repo + team params; team/repo stored and taggable on sessions.
@@ -15,6 +14,8 @@ Design choices (kept intentionally simple for a demo-ready build):
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import logging
 import os
@@ -25,7 +26,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 import httpx
-from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi import FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel, Field
@@ -38,8 +39,12 @@ DEVIN_API_KEY = os.getenv("DEVIN_API_KEY", "")
 DEVIN_ORG_ID = os.getenv("DEVIN_ORG_ID", "")
 DEVIN_API_BASE = os.getenv("DEVIN_API_BASE", "https://api.devin.ai").rstrip("/")
 DEFAULT_REPO = os.getenv("DEFAULT_REPO", "apache/superset")
+DEFAULT_TEAM = os.getenv("DEFAULT_TEAM", "") or None
 GITHUB_TOKEN = os.getenv("GITHUB_TOKEN", "")
+# Optional. When set, POST /webhook verifies X-Hub-Signature-256.
+GITHUB_WEBHOOK_SECRET = os.getenv("GITHUB_WEBHOOK_SECRET", "")
 # Issues must carry this label before /trigger will start a Devin session.
+# Webhook fires when this label is applied (issues.labeled).
 REMEDIATE_LABEL = os.getenv("REMEDIATE_LABEL", "Devin:remediate")
 STATE_FILE = Path(os.getenv("STATE_FILE", "/data/state.json"))
 DEVIN_MODE = os.getenv("DEVIN_MODE", "normal")  # normal | fast | lite | ultra | fusion
@@ -436,6 +441,52 @@ async def find_first_issue_with_label(repo: str, label: str) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
+# GitHub webhook helpers
+# ---------------------------------------------------------------------------
+
+
+def _verify_github_signature(body: bytes, signature_header: str | None) -> None:
+    """
+    Verify X-Hub-Signature-256 when GITHUB_WEBHOOK_SECRET is configured.
+    No-op when secret is unset (convenient for local SMEE.io testing).
+    """
+    if not GITHUB_WEBHOOK_SECRET:
+        return
+    if not signature_header or not signature_header.startswith("sha256="):
+        raise HTTPException(status_code=401, detail="Missing or invalid X-Hub-Signature-256")
+    expected = hmac.new(
+        GITHUB_WEBHOOK_SECRET.encode("utf-8"),
+        body,
+        hashlib.sha256,
+    ).hexdigest()
+    received = signature_header.removeprefix("sha256=")
+    if not hmac.compare_digest(expected, received):
+        raise HTTPException(status_code=401, detail="Webhook signature mismatch")
+
+
+def _should_trigger_from_label_event(payload: dict[str, Any]) -> tuple[bool, str]:
+    """
+    Fire only when the remediable label is applied to a real issue.
+
+    GitHub delivers this as X-GitHub-Event: issues, action: labeled.
+    """
+    action = payload.get("action")
+    issue = payload.get("issue") or {}
+
+    if "pull_request" in issue:
+        return False, "ignored: pull_request"
+
+    if action != "labeled":
+        return False, f"ignored: action={action} (want labeled)"
+
+    label_name = (payload.get("label") or {}).get("name") or ""
+    if label_name != REMEDIATE_LABEL:
+        return False, f"ignored: label={label_name!r} (want {REMEDIATE_LABEL!r})"
+
+    return True, f"accepted: labeled {REMEDIATE_LABEL}"
+
+
+# ---------------------------------------------------------------------------
 # Core remediation flow
 # ---------------------------------------------------------------------------
 
@@ -646,6 +697,7 @@ async def health() -> dict[str, Any]:
         "remediate_label": REMEDIATE_LABEL,
         "devin_configured": bool(DEVIN_API_KEY and DEVIN_ORG_ID),
         "github_token_configured": bool(GITHUB_TOKEN),
+        "webhook_secret_configured": bool(GITHUB_WEBHOOK_SECRET),
         "state_file": str(STATE_FILE),
     }
 
@@ -653,7 +705,7 @@ async def health() -> dict[str, Any]:
 @app.post("/trigger", response_model=TaskRecord)
 async def trigger(body: TriggerRequest) -> TaskRecord:
     """
-    Main entry point: start a Devin session for one issue that has the remediable label.
+    Manual entry point: start a Devin session for one issue that has the remediable label.
 
     - With issue_number: fetch that issue; reject if it lacks REMEDIATE_LABEL.
     - Without issue_number: auto-pick the first open issue labeled REMEDIATE_LABEL.
@@ -672,56 +724,109 @@ async def trigger(body: TriggerRequest) -> TaskRecord:
     )
 
 
-@app.post("/scan-for-work")
-async def scan_for_work(
-    repo: Optional[str] = Query(None, description="owner/name; defaults to DEFAULT_REPO"),
-    team: Optional[str] = Query(None, description="Optional team tag applied to triggered sessions"),
-    skip_existing: bool = Query(
-        True,
-        description="Skip issues already tracked with a non-error session",
-    ),
+@app.post("/webhook")
+async def github_webhook(
+    request: Request,
+    x_github_event: Optional[str] = Header(None, alias="X-GitHub-Event"),
+    x_hub_signature_256: Optional[str] = Header(None, alias="X-Hub-Signature-256"),
+    x_github_delivery: Optional[str] = Header(None, alias="X-GitHub-Delivery"),
 ) -> dict[str, Any]:
     """
-    Look for open issues with the remediable label and trigger remediation for each.
+    GitHub webhook receiver for label-change events.
+
+    Configure a repo webhook with event type **Issues**. This handler starts a
+    Devin session when action is ``labeled`` and the new label is REMEDIATE_LABEL
+    (default ``Devin:remediate``).
+
+    Signature verification runs only when GITHUB_WEBHOOK_SECRET is set.
     """
-    target_repo = _normalize_repo(repo or DEFAULT_REPO)
-    issues = await get_issues_with_label(target_repo, REMEDIATE_LABEL, state="open")
-    triggered: list[TaskRecord] = []
-    skipped: list[dict[str, Any]] = []
-    errors: list[dict[str, Any]] = []
+    body = await request.body()
+    _verify_github_signature(body, x_hub_signature_256)
 
-    for issue in issues:
-        number = int(issue["number"])
-        if skip_existing:
-            existing = find_task(target_repo, number)
-            if existing and existing.session_id and existing.status not in {"error"}:
-                skipped.append(
-                    {
-                        "issue_number": number,
-                        "reason": "already tracked",
-                        "session_id": existing.session_id,
-                        "status": existing.status,
-                    }
-                )
-                continue
-        try:
-            task = await trigger_remediation(
-                issue_number=number,
-                repo=target_repo,
-                team=team,
-                gh_issue=issue,
-            )
-            triggered.append(task)
-        except HTTPException as exc:
-            errors.append({"issue_number": number, "error": exc.detail})
+    event = (x_github_event or "").strip()
+    delivery = x_github_delivery or "unknown"
 
+    if event == "ping":
+        logger.info("GitHub webhook ping delivery=%s", delivery)
+        return {"ok": True, "event": "ping", "delivery": delivery}
+
+    if event != "issues":
+        logger.info("Ignoring GitHub event=%s delivery=%s", event, delivery)
+        return {
+            "ok": True,
+            "event": event,
+            "action": None,
+            "handled": False,
+            "reason": "unsupported event",
+            "delivery": delivery,
+        }
+
+    try:
+        payload = json.loads(body)
+    except json.JSONDecodeError as exc:
+        raise HTTPException(status_code=400, detail="Invalid JSON payload") from exc
+
+    action = payload.get("action")
+    should, reason = _should_trigger_from_label_event(payload)
+    logger.info(
+        "GitHub issues webhook delivery=%s action=%s should_trigger=%s reason=%s",
+        delivery,
+        action,
+        should,
+        reason,
+    )
+    if not should:
+        return {
+            "ok": True,
+            "event": event,
+            "action": action,
+            "handled": False,
+            "reason": reason,
+            "delivery": delivery,
+        }
+
+    issue = payload.get("issue") or {}
+    repo_full = (payload.get("repository") or {}).get("full_name")
+    if not repo_full:
+        raise HTTPException(status_code=400, detail="Missing repository.full_name in payload")
+    issue_number = issue.get("number")
+    if not issue_number:
+        raise HTTPException(status_code=400, detail="Missing issue.number in payload")
+
+    # Avoid duplicate sessions on redelivery or re-label noise.
+    existing = find_task(repo_full, int(issue_number))
+    if existing and existing.session_id and existing.status not in {"error"}:
+        logger.info(
+            "Skipping webhook trigger for %s#%s — already tracked session_id=%s status=%s",
+            repo_full,
+            issue_number,
+            existing.session_id,
+            existing.status,
+        )
+        return {
+            "ok": True,
+            "event": event,
+            "action": action,
+            "handled": False,
+            "reason": "already tracked",
+            "delivery": delivery,
+            "task": existing.model_dump(),
+        }
+
+    task = await trigger_remediation(
+        issue_number=int(issue_number),
+        repo=repo_full,
+        team=DEFAULT_TEAM,
+        gh_issue=issue,
+    )
     return {
-        "repo": target_repo,
-        "label": REMEDIATE_LABEL,
-        "scanned": len(issues),
-        "triggered": [t.model_dump() for t in triggered],
-        "skipped": skipped,
-        "errors": errors,
+        "ok": True,
+        "event": event,
+        "action": action,
+        "handled": True,
+        "reason": reason,
+        "delivery": delivery,
+        "task": task.model_dump(),
     }
 
 
