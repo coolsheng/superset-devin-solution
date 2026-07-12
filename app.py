@@ -700,6 +700,7 @@ async def health() -> dict[str, Any]:
         "github_token_configured": bool(GITHUB_TOKEN),
         "webhook_secret_configured": bool(GITHUB_WEBHOOK_SECRET),
         "state_file": str(STATE_FILE),
+        "mode": DEVIN_MODE
     }
 
 
