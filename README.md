@@ -4,6 +4,35 @@ Local demo service: label a GitHub issue (or call `/trigger`) → orchestrator s
 
 **Demo focus:** one breaking-change dependency upgrade on a forked Superset repo.
 
+```mermaid
+flowchart LR
+    subgraph Triggers
+        OP["Operator<br/>POST /trigger"]
+        GH_L["GitHub Issues<br/>label: Devin:remediate"]
+        SMEE["SMEE proxy<br/>local only"]
+    end
+
+    subgraph Orchestrator
+        API["FastAPI<br/>app.py"]
+        STATE[("state.json")]
+        UI["/ · /tasks · /report"]
+    end
+
+    subgraph External
+        GH["GitHub API<br/>fetch issue + labels"]
+        DEVIN["Devin API v3<br/>create session"]
+        WORK["GitHub issue + PR<br/>comments · fix · PR"]
+    end
+
+    OP --> API
+    GH_L --> SMEE --> API
+    GH_L -.->|public host| API
+    API -->|"label gate"| GH
+    API -->|"session + tags"| DEVIN
+    API --> STATE --> UI
+    DEVIN --> WORK
+```
+
 ---
 
 ## Prerequisites
@@ -171,6 +200,13 @@ Then use the same trigger / SMEE steps as above.
 | Stale dashboard status | Call `/tasks?refresh=true` or reload after a refresh |
 
 ---
+
+## TODOs
+
+* Add authentication and authorisation for the orchestrator API
+* Add rate limiting for the orchestrator API if to be used in production
+* Add more comprehensive logging and monitoring
+* Add errorhandling for more robust implementation
 
 ## License
 
