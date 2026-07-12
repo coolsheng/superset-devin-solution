@@ -243,6 +243,7 @@ Resolve the issue with a minimal, complete, and correct fix. Prioritize correctn
 - Make the smallest set of changes that fully resolves the issue.
 - Verify your changes (run tests, linters, or type checks where relevant) and fix any issues you introduce.
 - Work on a new branch. Never push directly to the default branch.
+- PR your resulting fix against Master branch
 
 ## Communication
 - Post updates on the **original issue** (#{issue_number}) at key moments: after exploration, if you hit blockers, and when finished.
