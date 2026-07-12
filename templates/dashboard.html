@@ -1,0 +1,296 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Devin Issue Remediation Orchestrator</title>
+  <style>
+    :root {
+      --bg: #0b1020;
+      --panel: #141b2d;
+      --border: #243049;
+      --text: #e8eefc;
+      --muted: #9aa8c7;
+      --accent: #6ea8fe;
+      --ok: #3dd68c;
+      --warn: #f5c542;
+      --err: #ff6b7a;
+      --chip: #1c2740;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif;
+      background: radial-gradient(1200px 600px at 10% -10%, #1a2744 0%, var(--bg) 55%);
+      color: var(--text);
+      min-height: 100vh;
+    }
+    header {
+      padding: 28px 32px 12px;
+      border-bottom: 1px solid var(--border);
+    }
+    header h1 {
+      margin: 0 0 6px;
+      font-size: 1.45rem;
+      letter-spacing: -0.02em;
+    }
+    header p {
+      margin: 0;
+      color: var(--muted);
+      font-size: 0.95rem;
+    }
+    .badge {
+      display: inline-block;
+      margin-top: 10px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 0.78rem;
+      background: var(--chip);
+      border: 1px solid var(--border);
+      color: var(--muted);
+    }
+    .badge.ok { color: var(--ok); border-color: rgba(61, 214, 140, 0.35); }
+    .badge.warn { color: var(--warn); border-color: rgba(245, 197, 66, 0.35); }
+    main { padding: 24px 32px 48px; }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+      gap: 14px;
+      margin-bottom: 28px;
+    }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 16px 18px;
+    }
+    .card .label {
+      color: var(--muted);
+      font-size: 0.8rem;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
+    .card .value {
+      margin-top: 8px;
+      font-size: 1.8rem;
+      font-weight: 650;
+      letter-spacing: -0.03em;
+    }
+    h2 {
+      margin: 0 0 12px;
+      font-size: 1.05rem;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      overflow: hidden;
+    }
+    th, td {
+      text-align: left;
+      padding: 12px 14px;
+      border-bottom: 1px solid var(--border);
+      vertical-align: top;
+      font-size: 0.9rem;
+    }
+    th {
+      color: var(--muted);
+      font-weight: 600;
+      font-size: 0.78rem;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      background: rgba(255,255,255,0.02);
+    }
+    tr:last-child td { border-bottom: none; }
+    a { color: var(--accent); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    .status {
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 0.78rem;
+      background: var(--chip);
+      border: 1px solid var(--border);
+      white-space: nowrap;
+    }
+    .status.running, .status.claimed, .status.new, .status.created, .status.pending { color: var(--warn); }
+    .status.exit, .status.finished { color: var(--ok); }
+    .status.error { color: var(--err); }
+    .muted { color: var(--muted); }
+    .empty {
+      padding: 28px;
+      text-align: center;
+      color: var(--muted);
+      border: 1px dashed var(--border);
+      border-radius: 14px;
+      background: rgba(20, 27, 45, 0.5);
+    }
+    code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 0.84em;
+      background: var(--chip);
+      padding: 1px 6px;
+      border-radius: 6px;
+    }
+    .groups {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+      gap: 14px;
+      margin-bottom: 28px;
+    }
+    .groups ul {
+      margin: 8px 0 0;
+      padding-left: 18px;
+      color: var(--muted);
+    }
+    footer {
+      margin-top: 28px;
+      color: var(--muted);
+      font-size: 0.82rem;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>Devin Issue Remediation Orchestrator</h1>
+    <p>Thin control plane · Devin as the engineering primitive · demo default repo: <code>{{ default_repo }}</code></p>
+    {% if devin_configured %}
+      <span class="badge ok">Devin API configured</span>
+    {% else %}
+      <span class="badge warn">Set DEVIN_API_KEY + DEVIN_ORG_ID</span>
+    {% endif %}
+  </header>
+
+  <main>
+    <section class="grid">
+      <div class="card">
+        <div class="label">Total processed</div>
+        <div class="value">{{ report.summary.total_processed }}</div>
+      </div>
+      <div class="card">
+        <div class="label">Active</div>
+        <div class="value">{{ report.summary.active }}</div>
+      </div>
+      <div class="card">
+        <div class="label">Success signals</div>
+        <div class="value">{{ report.summary.success_signals }}</div>
+      </div>
+      <div class="card">
+        <div class="label">With PRs</div>
+        <div class="value">{{ report.summary.with_pull_requests }}</div>
+      </div>
+      <div class="card">
+        <div class="label">Errors</div>
+        <div class="value">{{ report.summary.error_signals }}</div>
+      </div>
+    </section>
+
+    <section class="groups">
+      <div class="card">
+        <h2>By team</h2>
+        {% if report.by_team %}
+          <ul>
+            {% for team, count in report.by_team.items() %}
+              <li><code>{{ team }}</code> — {{ count }}</li>
+            {% endfor %}
+          </ul>
+        {% else %}
+          <p class="muted">No tasks yet.</p>
+        {% endif %}
+      </div>
+      <div class="card">
+        <h2>By repo</h2>
+        {% if report.by_repo %}
+          <ul>
+            {% for repo, count in report.by_repo.items() %}
+              <li><code>{{ repo }}</code> — {{ count }}</li>
+            {% endfor %}
+          </ul>
+        {% else %}
+          <p class="muted">No tasks yet.</p>
+        {% endif %}
+      </div>
+      <div class="card">
+        <h2>By status</h2>
+        {% if report.by_status %}
+          <ul>
+            {% for status, count in report.by_status.items() %}
+              <li><code>{{ status }}</code> — {{ count }}</li>
+            {% endfor %}
+          </ul>
+        {% else %}
+          <p class="muted">No tasks yet.</p>
+        {% endif %}
+      </div>
+    </section>
+
+    <section>
+      <h2>Tasks</h2>
+      {% if tasks %}
+        <table>
+          <thead>
+            <tr>
+              <th>Issue</th>
+              <th>Repo</th>
+              <th>Team</th>
+              <th>Status</th>
+              <th>Session</th>
+              <th>PRs</th>
+              <th>Updated</th>
+            </tr>
+          </thead>
+          <tbody>
+            {% for t in tasks|reverse %}
+              <tr>
+                <td>
+                  <a href="https://github.com/{{ t.repo }}/issues/{{ t.issue_number }}" target="_blank" rel="noopener">
+                    #{{ t.issue_number }}
+                  </a>
+                </td>
+                <td><code>{{ t.repo }}</code></td>
+                <td class="muted">{{ t.team or "—" }}</td>
+                <td>
+                  <span class="status {{ t.status }}">{{ t.status }}{% if t.status_detail %} · {{ t.status_detail }}{% endif %}</span>
+                </td>
+                <td>
+                  {% if t.session_url %}
+                    <a href="{{ t.session_url }}" target="_blank" rel="noopener">Open</a>
+                    <div class="muted"><code>{{ t.session_id }}</code></div>
+                  {% else %}
+                    <span class="muted">—</span>
+                  {% endif %}
+                </td>
+                <td>
+                  {% if t.pull_requests %}
+                    {% for pr in t.pull_requests %}
+                      <div><a href="{{ pr.pr_url }}" target="_blank" rel="noopener">PR</a>{% if pr.pr_state %} <span class="muted">({{ pr.pr_state }})</span>{% endif %}</div>
+                    {% endfor %}
+                  {% else %}
+                    <span class="muted">—</span>
+                  {% endif %}
+                </td>
+                <td class="muted">{{ t.updated_at }}</td>
+              </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      {% else %}
+        <div class="empty">
+          No remediations yet. Trigger one with
+          <code>POST /trigger</code>
+          — e.g.
+          <code>{"issue_number": 1, "repo": "you/superset-fork", "team": "platform"}</code>
+        </div>
+      {% endif %}
+    </section>
+
+    <footer>
+      Strategic observability only — per-issue progress lives as comments on the GitHub issue.
+      Refresh statuses via <code>GET /tasks?refresh=true</code> or <code>GET /report?refresh=true</code>.
+      Generated at {{ report.generated_at }}.
+    </footer>
+  </main>
+</body>
+</html>
