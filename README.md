@@ -136,22 +136,62 @@ If `/trigger` is called without the label, it returns `400` with:
 
 ### GitHub webhook (`POST /webhook`)
 
-Point a GitHub repo webhook at the orchestrator:
+Point a GitHub repo webhook at the orchestrator (directly if public, or via SMEE for local dev).
 
 | Field | Value |
 |-------|--------|
-| Payload URL | `https://<host>/webhook` (or a SMEE channel for local dev) |
+| Payload URL | `https://<host>/webhook` **or** your SMEE channel URL |
 | Content type | `application/json` |
 | Secret | optional; set `GITHUB_WEBHOOK_SECRET` to match |
-| Events | **Issues** |
+| Events | **Issues** only |
 
 **When a session is created:**
 
-- `issues.labeled` and the new label is `Devin:remediate`
-- PRs and other actions are acknowledged but ignored
+- `issues.labeled` and the new label is exactly `Devin:remediate` (`REMEDIATE_LABEL`)
+- Other issue actions (`opened`, `edited`, other labels, etc.) are acknowledged but **ignored**
+- PRs are ignored
 - Already-tracked issues with an active session are skipped
 
-Smoke-test without GitHub:
+GitHub cannot filter webhooks by label name — subscribe to **Issues**, and the orchestrator filters for `Devin:remediate`.
+
+#### Local dev with SMEE.io
+
+GitHub cannot reach `localhost`. [SMEE](https://smee.io) tunnels webhook deliveries to your machine.
+
+1. **Create a channel** at [https://smee.io](https://smee.io) (or reuse an existing one).
+2. **Start the orchestrator** (Docker or local uvicorn on port 8000).
+3. **Start the SMEE proxy** (requires Node.js / `npx`):
+
+```bash
+./scripts/smee-proxy.sh
+```
+
+Default channel and target (override with env vars if needed):
+
+```bash
+# Defaults baked into the script — change SMEE_URL if you use another channel
+SMEE_URL=https://smee.io/xxx
+TARGET=http://localhost:8000/webhook
+
+# One-liner equivalent:
+npx --yes smee-client --url https://smee.io/xxx --target http://localhost:8000/webhook
+```
+
+4. **Configure the GitHub webhook** on the target repo (**Settings → Webhooks → Add webhook**):
+
+| Field | Value |
+|-------|--------|
+| Payload URL | `https://smee.io/xxx` (your channel URL) |
+| Content type | `application/json` |
+| Secret | leave blank unless `GITHUB_WEBHOOK_SECRET` is set |
+| Events | **Let me select individual events** → **Issues** |
+| Active | checked |
+
+5. **Test:** GitHub sends a `ping` on save (SMEE + orchestrator should show it). Then apply label **`Devin:remediate`** on an issue — that is the only label that starts a Devin session.
+
+Keep both the orchestrator and `./scripts/smee-proxy.sh` running while testing. Stop with Ctrl+C when done.
+
+Smoke-test the receiver without GitHub/SMEE:
 
 ```bash
 curl -s -X POST http://localhost:8000/webhook \
@@ -270,6 +310,8 @@ Sessions are created with:
 ```
 .
 ├── app.py                 # FastAPI app, Devin client, state, endpoints
+├── scripts/
+│   └── smee-proxy.sh      # Local SMEE.io → localhost:8000/webhook
 ├── templates/
 │   └── dashboard.html     # Simple Loom dashboard
 ├── requirements.txt
